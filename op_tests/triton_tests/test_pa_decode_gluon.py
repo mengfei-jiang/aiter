@@ -1207,7 +1207,7 @@ def test_get_recommended_splits(monkeypatch, num_seqs, num_kv_heads, kwargs, exp
     [
         (1, {}, 256),
         (1, {"max_context_length": 1024}, 8),
-        (32, {"max_context_length": 8192}, 32),
+        (32, {"max_context_length": 8192}, 16),
         (3, {"max_context_length": 220000}, 256),
         (1, {"max_context_length": 131072}, 512),
         (8, {"max_context_length": 32768, "query_length": 4}, 32),

@@ -109,7 +109,11 @@ def _gfx1250_recommended_splits(programs, query_length, max_context_length):
     """
     num_cu = torch.cuda.get_device_properties().multi_processor_count
     target = 3 * num_cu / (programs * query_length)
-    splits = 1 << max(0, round(math.log2(max(target, 1.0))))
+    log_target = math.log2(max(target, 1.0))
+    # Single-query decode is faster with the lower power of two.
+    splits = 1 << max(
+        0, math.floor(log_target) if query_length == 1 else round(log_target)
+    )
     if max_context_length is None:
         return min(splits, 256)
     tokens_cap = 1 << max(0, (max(1, max_context_length // 128)).bit_length() - 1)
@@ -4122,7 +4126,9 @@ def paged_attention_decode_ps_reduce_kernel(
     HEAD_SIZE_POW2: tl.constexpr,
     USE_SINKS: tl.constexpr,
     MAX_CONTEXT_PARTITION_NUM: tl.constexpr,
-    PARTITION_CHUNK: tl.constexpr = 32,
+    # The chunked loop waits on each chunk's loads in turn: on gfx1250, 256
+    # partitions took 12.4 us in chunks of 32 and 4.1 us in one pass.
+    PARTITION_CHUNK: tl.constexpr = 256,
 ):
     """
     Triton port of FlyDSL `compile_pa_decode_sw_reduce`.

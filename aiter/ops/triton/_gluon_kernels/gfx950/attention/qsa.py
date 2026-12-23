@@ -148,6 +148,7 @@ def _load_tile(
     WIDTH_HEAD: gl.constexpr,
     WIDTH_TAIL: gl.constexpr,
     HAS_SCALES: gl.constexpr,
+    PAIRED_TILES: gl.constexpr,
 ):
     k_n = tile * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, k_load))
     v_n = tile * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, v_load))
@@ -177,17 +178,37 @@ def _load_tile(
     keys = _gather_rows(k_words, k_slots, k_head, k_row_words, k_load, K_WORDS)
     values = _gather_rows(v_words, v_slots, v_head, v_row_words, v_load, V_WORDS)
     if HAS_SCALES:
-        s_slots = _tile_slots(
-            slots_smem,
-            tail_smem,
-            num_head_valid,
-            first_slot,
-            s_n,
-            num_valid,
-            active,
-            WIDTH_HEAD,
-            WIDTH_TAIL,
-        )
+        if PAIRED_TILES:
+            # One slot and one scale per lane (lanes 16-63 repeat lanes 0-15),
+            # moved to the score columns' layout where they are used
+            # (`_attend_tile`): in that layout every lane holds four columns,
+            # so the scales took four LDS slot reads and four global loads a
+            # lane per tensor.
+            lane_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+            lane_n = tile * BLOCK_N + gl.arange(0, BLOCK_N, layout=lane_layout)
+            s_slots = _tile_slots(
+                slots_smem,
+                tail_smem,
+                num_head_valid,
+                first_slot,
+                lane_n,
+                num_valid,
+                active,
+                WIDTH_HEAD,
+                WIDTH_TAIL,
+            )
+        else:
+            s_slots = _tile_slots(
+                slots_smem,
+                tail_smem,
+                num_head_valid,
+                first_slot,
+                s_n,
+                num_valid,
+                active,
+                WIDTH_HEAD,
+                WIDTH_TAIL,
+            )
         offs = s_slots.to(gl.int64) * s_row + s_head
         ks = gl.load(k_scale + offs)
         vs = gl.load(v_scale + offs)
@@ -222,6 +243,7 @@ def _attend_tile(
     BLOCK_N: gl.constexpr,
     IS_FP8: gl.constexpr,
     HAS_SCALES: gl.constexpr,
+    PAIRED_TILES: gl.constexpr,
 ):
     k_word_smem.store(k_tile)
     keys = k_smem.permute([1, 0]).load(k_layout)
@@ -230,6 +252,9 @@ def _attend_tile(
     scores = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, qk_mma)
     scores = cdna4.mfma(q_op, keys, scores)
     if HAS_SCALES:
+        if PAIRED_TILES:
+            ks = gl.convert_layout(ks, gl.SliceLayout(0, qk_mma))
+            vs = gl.convert_layout(vs, gl.SliceLayout(0, qk_mma))
         scores = scores * (ks * qk_scale)[None, :]
     else:
         scores = scores * qk_scale
@@ -280,13 +305,20 @@ _qsa_sparse_paged_gqa_repr = make_kernel_repr(
         "BLOCK_N",
         "SPLIT",
         "HAS_SCALES",
+        "PAIRED_TILES",
     ],
 )
 
 
 @gluon.jit(
     repr=_qsa_sparse_paged_gqa_repr,
-    do_not_specialize=["num_splits", "num_rows", "num_cache_pages", "num_requests"],
+    do_not_specialize=[
+        "num_splits",
+        "num_rows",
+        "num_cache_pages",
+        "num_requests",
+        "table_cols",
+    ],
 )
 def _qsa_sparse_paged_gqa_gluon_kernel(
     q,
@@ -305,6 +337,7 @@ def _qsa_sparse_paged_gqa_gluon_kernel(
     num_rows,
     num_cache_pages,
     num_requests,
+    table_cols,
     stride_q_n,
     stride_q_h,
     stride_k_slot,
@@ -329,6 +362,7 @@ def _qsa_sparse_paged_gqa_gluon_kernel(
     BLOCK_N: gl.constexpr,
     SPLIT: gl.constexpr,
     HAS_SCALES: gl.constexpr,
+    PAIRED_TILES: gl.constexpr,
     num_warps: gl.constexpr,
 ):
     BLOCK_M: gl.constexpr = 16
@@ -377,8 +411,17 @@ def _qsa_sparse_paged_gqa_gluon_kernel(
     head_cols = gl.arange(0, WIDTH_HEAD, layout=head_layout)
     logical = cdna4.buffer_load(index_row, head_cols)
     lpage = gl.maximum(logical, 0) // PAGE_SIZE
-    ok = row_ok & (logical >= 0) & (lpage < TABLE_WIDTH)
-    page = gl.load(table_row + gl.minimum(lpage, TABLE_WIDTH - 1), mask=ok, other=-1)
+    if PAIRED_TILES:
+        # Unmasked page reads clamped into the table row's real width: the
+        # masked gather compiled to one branch per element. Entries past the
+        # selection are masked out below by `ok`, as before.
+        ok = row_ok & (logical >= 0) & (lpage < table_cols)
+        page = gl.load(table_row + gl.minimum(lpage, table_cols - 1))
+    else:
+        ok = row_ok & (logical >= 0) & (lpage < TABLE_WIDTH)
+        page = gl.load(
+            table_row + gl.minimum(lpage, TABLE_WIDTH - 1), mask=ok, other=-1
+        )
     ok = ok & (page >= 0) & (page < num_cache_pages)
     head = gl.where(ok, page * PAGE_SIZE + gl.maximum(logical, 0) % PAGE_SIZE, -1)
     head_valid = ok.to(gl.int32)
@@ -398,10 +441,16 @@ def _qsa_sparse_paged_gqa_gluon_kernel(
             other=-1,
         )
         tl_lpage = gl.maximum(tl_logical, 0) // PAGE_SIZE
-        tl_ok = row_ok & (tl_logical >= 0) & (tl_lpage < TABLE_WIDTH)
-        tl_page = gl.load(
-            table_row + gl.minimum(tl_lpage, TABLE_WIDTH - 1), mask=tl_ok, other=-1
-        )
+        if PAIRED_TILES:
+            tl_ok = row_ok & (tl_logical >= 0) & (tl_lpage < table_cols)
+            tl_page = gl.load(table_row + gl.minimum(tl_lpage, table_cols - 1))
+        else:
+            tl_ok = row_ok & (tl_logical >= 0) & (tl_lpage < TABLE_WIDTH)
+            tl_page = gl.load(
+                table_row + gl.minimum(tl_lpage, TABLE_WIDTH - 1),
+                mask=tl_ok,
+                other=-1,
+            )
         tl_ok = tl_ok & (tl_page >= 0) & (tl_page < num_cache_pages)
         tail = gl.where(
             tl_ok, tl_page * PAGE_SIZE + gl.maximum(tl_logical, 0) % PAGE_SIZE, -1
@@ -484,66 +533,188 @@ def _qsa_sparse_paged_gqa_gluon_kernel(
         WIDTH_HEAD,
         WIDTH_TAIL,
         HAS_SCALES,
+        PAIRED_TILES,
     )
-    for i in range(first, last):
-        k_nxt, v_nxt, ks_nxt, vs_nxt, s_nxt = _load_tile(
-            slots_smem,
-            tail_smem,
-            num_head_valid,
-            first_slot,
-            k_words,
-            v_words,
-            k_scale,
-            v_scale,
-            i + 1,
-            num_valid,
-            i + 1 < last,
-            k_head,
-            v_head,
-            k_row_words,
-            v_row_words,
-            stride_s_slot,
-            s_head,
-            k_load,
-            v_load,
-            s_layout,
-            K_WORDS,
-            V_WORDS,
-            BLOCK_N,
-            WIDTH_HEAD,
-            WIDTH_TAIL,
-            HAS_SCALES,
-        )
-        m_i, l_i, acc = _attend_tile(
-            q_op,
-            k_cur,
-            v_cur,
-            ks_cur,
-            vs_cur,
-            s_cur,
-            m_i,
-            l_i,
-            acc,
-            qk_scale,
-            k_word_smem,
-            k_smem,
-            v_word_smem,
-            v_smem,
-            qk_mma,
-            k_layout,
-            pv_mma,
-            p_layout,
-            v_layout,
-            BLOCK_M,
-            BLOCK_N,
-            IS_FP8,
-            HAS_SCALES,
-        )
-        k_cur = k_nxt
-        v_cur = v_nxt
-        ks_cur = ks_nxt
-        vs_cur = vs_nxt
-        s_cur = s_nxt
+    if PAIRED_TILES:
+        # Two tiles per trip on two register sets. With one tile per trip the
+        # loop-carried `cur = nxt` copies read the prefetched registers, so
+        # every trip ended in vmcnt(0); here tile i + 2 is gathered into the
+        # registers tile i just freed. Same tile order and arithmetic.
+        for i in range(first, last, 2):
+            k_b, v_b, ks_b, vs_b, s_b = _load_tile(
+                slots_smem,
+                tail_smem,
+                num_head_valid,
+                first_slot,
+                k_words,
+                v_words,
+                k_scale,
+                v_scale,
+                i + 1,
+                num_valid,
+                i + 1 < last,
+                k_head,
+                v_head,
+                k_row_words,
+                v_row_words,
+                stride_s_slot,
+                s_head,
+                k_load,
+                v_load,
+                s_layout,
+                K_WORDS,
+                V_WORDS,
+                BLOCK_N,
+                WIDTH_HEAD,
+                WIDTH_TAIL,
+                HAS_SCALES,
+                PAIRED_TILES,
+            )
+            m_i, l_i, acc = _attend_tile(
+                q_op,
+                k_cur,
+                v_cur,
+                ks_cur,
+                vs_cur,
+                s_cur,
+                m_i,
+                l_i,
+                acc,
+                qk_scale,
+                k_word_smem,
+                k_smem,
+                v_word_smem,
+                v_smem,
+                qk_mma,
+                k_layout,
+                pv_mma,
+                p_layout,
+                v_layout,
+                BLOCK_M,
+                BLOCK_N,
+                IS_FP8,
+                HAS_SCALES,
+                PAIRED_TILES,
+            )
+            k_cur, v_cur, ks_cur, vs_cur, s_cur = _load_tile(
+                slots_smem,
+                tail_smem,
+                num_head_valid,
+                first_slot,
+                k_words,
+                v_words,
+                k_scale,
+                v_scale,
+                i + 2,
+                num_valid,
+                i + 2 < last,
+                k_head,
+                v_head,
+                k_row_words,
+                v_row_words,
+                stride_s_slot,
+                s_head,
+                k_load,
+                v_load,
+                s_layout,
+                K_WORDS,
+                V_WORDS,
+                BLOCK_N,
+                WIDTH_HEAD,
+                WIDTH_TAIL,
+                HAS_SCALES,
+                PAIRED_TILES,
+            )
+            # An odd tile count ends on an empty tile: every column of `s_b`
+            # is masked, which leaves m_i, l_i and acc unchanged.
+            m_i, l_i, acc = _attend_tile(
+                q_op,
+                k_b,
+                v_b,
+                ks_b,
+                vs_b,
+                s_b & (i + 1 < last),
+                m_i,
+                l_i,
+                acc,
+                qk_scale,
+                k_word_smem,
+                k_smem,
+                v_word_smem,
+                v_smem,
+                qk_mma,
+                k_layout,
+                pv_mma,
+                p_layout,
+                v_layout,
+                BLOCK_M,
+                BLOCK_N,
+                IS_FP8,
+                HAS_SCALES,
+                PAIRED_TILES,
+            )
+    else:
+        for i in range(first, last):
+            k_nxt, v_nxt, ks_nxt, vs_nxt, s_nxt = _load_tile(
+                slots_smem,
+                tail_smem,
+                num_head_valid,
+                first_slot,
+                k_words,
+                v_words,
+                k_scale,
+                v_scale,
+                i + 1,
+                num_valid,
+                i + 1 < last,
+                k_head,
+                v_head,
+                k_row_words,
+                v_row_words,
+                stride_s_slot,
+                s_head,
+                k_load,
+                v_load,
+                s_layout,
+                K_WORDS,
+                V_WORDS,
+                BLOCK_N,
+                WIDTH_HEAD,
+                WIDTH_TAIL,
+                HAS_SCALES,
+                PAIRED_TILES,
+            )
+            m_i, l_i, acc = _attend_tile(
+                q_op,
+                k_cur,
+                v_cur,
+                ks_cur,
+                vs_cur,
+                s_cur,
+                m_i,
+                l_i,
+                acc,
+                qk_scale,
+                k_word_smem,
+                k_smem,
+                v_word_smem,
+                v_smem,
+                qk_mma,
+                k_layout,
+                pv_mma,
+                p_layout,
+                v_layout,
+                BLOCK_M,
+                BLOCK_N,
+                IS_FP8,
+                HAS_SCALES,
+                PAIRED_TILES,
+            )
+            k_cur = k_nxt
+            v_cur = v_nxt
+            ks_cur = ks_nxt
+            vs_cur = vs_nxt
+            s_cur = s_nxt
 
     l_i = gl.convert_layout(l_i, gl.SliceLayout(1, pv_mma))
     m_i = gl.convert_layout(m_i, gl.SliceLayout(1, pv_mma))

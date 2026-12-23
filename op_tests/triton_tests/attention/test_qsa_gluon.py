@@ -181,3 +181,102 @@ def test_unknown_backend_raises():
     q, k, v, idx, table, t2r = _attn_case(4, 1, 256, 259, 0.0, (12, 1), seed=9)
     with pytest.raises(ValueError, match="Unknown backend"):
         qsa.qsa_sparse_paged_gqa(q, k, v, idx, table, t2r, backend="Gluon")
+
+
+# -- paired tiles ------------------------------------------------------------
+
+# Calls without a split, next to the two prefill chunks of _ATTN_CASES:
+# several requests, a group of 6 query heads, a short tail width.
+_NO_SPLIT_CASES = [
+    (2048, 8, 4096, 2051, 0.02, (12, 1)),
+    (1100, 4, 8192, 2051, 0.02, (6, 1)),
+    (2100, 3, 1000, 257, 0.1, (12, 1)),
+]
+
+
+def _splits(tokens, kv_heads):
+    """The split count of the Gluon kernel, as the wrapper computes it."""
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    gqa = qsa._gluon_config()["sparse_paged_gqa"]
+    return max(1, gqa["workgroups_per_cu"] * get_cu_num() // (tokens * kv_heads))
+
+
+def _paired_and_single(q, k, v, idx, table, t2r, single_idx=None):
+    k, k_scale = _fp8_rows(k)
+    v, v_scale = _fp8_rows(v)
+    out = {}
+    for paired, rows in (
+        (True, idx),
+        (False, idx if single_idx is None else single_idx),
+    ):
+        out[paired] = qsa.qsa_sparse_paged_gqa(
+            q,
+            k,
+            v,
+            rows,
+            table,
+            t2r,
+            256**-0.5,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            backend="gluon",
+            paired_tiles=paired,
+        )
+    return out[True], out[False]
+
+
+@pytest.mark.parametrize("page", [16, 64])
+@pytest.mark.parametrize("case", _ATTN_CASES + _NO_SPLIT_CASES)
+def test_paired_tiles_are_bit_identical(case, page):
+    """Split calls keep one tile either way. Calls without a split use paired
+    tiles and must give the same bits, also for an odd tile count."""
+    *shape, heads = case
+    q, k, v, idx, table, t2r = _attn_case(
+        *shape, heads, seed=shape[0] + shape[3] + 1, page=page
+    )
+    t2r[min(1, q.shape[0] - 1)] = -1
+    if case in _NO_SPLIT_CASES:
+        assert _splits(q.shape[0], heads[1]) == 1
+    paired, single = _paired_and_single(q, k, v, idx, table, t2r)
+    assert torch.equal(paired, single)
+
+
+def test_paired_tiles_drop_selections_outside_the_table():
+    q, k, v, idx, table, t2r = _attn_case(2100, 1, 4096, 2051, 0.0, (12, 1), seed=9)
+    assert _splits(q.shape[0], 1) == 1
+    # Positions after the 4096 / 16 pages of the table, and negative ones.
+    idx[:, :64] = 4096 + torch.arange(64, device="cuda", dtype=torch.int32) * 16
+    idx[:, 64:96] = -5
+    paired, single = _paired_and_single(q, k, v, idx, table, t2r)
+    assert torch.equal(paired, single)
+
+
+@pytest.mark.parametrize("page", [16, 64])
+def test_paired_tiles_read_only_the_real_table_width(page):
+    """A table of 63 columns has a TABLE_WIDTH bucket of 64. Selections on
+    page 63 are in the bucket but after the real columns. Paired tiles clamp
+    page reads to the real width and drop them. The single-tile reference gets
+    -1 for them."""
+    q, k, v, idx, table, t2r = _attn_case(
+        2100, 3, 63 * page, 257, 0.02, (12, 1), seed=11, page=page
+    )
+    assert table.shape[1] == 63
+    assert _splits(q.shape[0], 1) == 1
+    idx[:, :page] = 63 * page + torch.arange(page, device="cuda", dtype=torch.int32)
+    single_idx = idx.clone()
+    single_idx[:, :page] = -1
+    paired, single = _paired_and_single(q, k, v, idx, table, t2r, single_idx)
+    assert torch.equal(paired, single)
+
+
+def test_paired_tiles_change_nothing_for_bf16_and_triton():
+    q, k, v, idx, table, t2r = _attn_case(2100, 1, 4096, 2051, 0.0, (12, 1), seed=12)
+    for backend in ("gluon", "triton"):
+        out = [
+            qsa.qsa_sparse_paged_gqa(
+                q, k, v, idx, table, t2r, backend=backend, paired_tiles=paired
+            )
+            for paired in (True, False)
+        ]
+        assert torch.equal(out[0], out[1]), backend

@@ -10,6 +10,7 @@ Shapes from Qwen3.8-Flash-Next-120B:
 Usage:
     python op_tests/op_benchmarks/triton/bench_qsa.py
     python op_tests/op_benchmarks/triton/bench_qsa.py --op select
+    python op_tests/op_benchmarks/triton/bench_qsa.py --op select --stacked-decode
     python op_tests/op_benchmarks/triton/bench_qsa.py --op gqa --metric bandwidth
     python op_tests/op_benchmarks/triton/bench_qsa.py --op logits \
         --index-dtype fp4 --stacked-decode
@@ -204,6 +205,10 @@ _SELECT_SHAPES = [
     # prefill
     (1, 1024, 4096),
     (1, 4096, 4096),
+    # long contexts: 16384 index groups
+    (64, 1, 65536),
+    (64, 3, 65536),
+    (1, 4096, 65536),
 ]
 
 
@@ -274,7 +279,7 @@ _LOGITS_POOL_FIELDS = [
 ]
 
 
-def _make_select_kernel_fn(name, stacked_decode):
+def _make_select_kernel_fn(name, stacked_decode, backend=None):
     def kernel_fn(
         index_q,
         compressed,
@@ -312,6 +317,7 @@ def _make_select_kernel_fn(name, stacked_decode):
                 BUDGET,
                 RATIO,
                 out=out,
+                backend=backend,
                 **kwargs,
             )
 
@@ -330,9 +336,13 @@ def bench_select(args):
         x_names=["batch", "tokens_per_seq", "context_len"],
         x_vals=_SELECT_SHAPES,
         line_arg="provider",
-        line_vals=[name],
-        line_names=[f"{fn_name} ({unit})"],
-        styles=[("blue", "-")],
+        line_vals=[name] if name == "logits" else [name, "select_gluon"],
+        line_names=(
+            [f"{fn_name} ({unit})"]
+            if name == "logits"
+            else [f"{fn_name} ({unit})", f"{fn_name} gluon ({unit})"]
+        ),
+        styles=[("blue", "-"), ("red", "-")],
         ylabel=unit,
         plot_name=get_caller_name_no_ext() + "_" + name,
         args={},
@@ -340,6 +350,9 @@ def bench_select(args):
 
     @triton.testing.perf_report([config])
     def _run(batch, tokens_per_seq, context_len, provider):
+        # The Gluon indexer takes BF16 index keys only.
+        if provider == "select_gluon" and args.index_dtype != "bf16":
+            return float("nan")
         torch.manual_seed(42)
         pool_gen = functools.partial(
             _generate_select_pool_inputs,
@@ -356,7 +369,8 @@ def bench_select(args):
         rows = rot_bufs[0]["rows"]
         elem = 2  # bf16
 
-        ms = bencher.bench(_make_select_kernel_fn(name, args.stacked_decode))
+        backend = "gluon" if provider == "select_gluon" else None
+        ms = bencher.bench(_make_select_kernel_fn(name, args.stacked_decode, backend))
         if args.metric == "time":
             return ms
         # Count only bytes that rotate through the pool. The wrappers allocate
